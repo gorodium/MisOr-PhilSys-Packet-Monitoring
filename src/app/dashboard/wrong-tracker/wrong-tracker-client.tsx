@@ -146,14 +146,19 @@ export function WrongTrackerClient() {
       initialCategory = "MVS Concerns";
     }
 
+    const resolvedTrackerId: number | "" = foundTracker ? foundTracker.id : (trackersList[0]?.id ?? "");
+    const fallbackAssigneeId: number | "" = lowerRemarks.includes("still in progress")
+      ? (joshua?.id ?? aaron?.id ?? "")
+      : (aaron?.id ?? joshua?.id ?? "");
+
     return {
       defaultTrackerName,
-      trackerId: foundTracker ? foundTracker.id : (trackersList[0]?.id || ""),
+      trackerId: resolvedTrackerId,
       subject: `${defaultTrackerName} - Misamis Oriental`,
       description: `TRN: ${packet.normalizedPacketCode}\n\nDescribe the TRN issue/s: ${remarksToUse}`,
       initialAssigneeId,
       initialCategory,
-      fallbackAssigneeId: lowerRemarks.includes("still in progress") ? (joshua?.id ?? aaron?.id ?? "") : (aaron?.id ?? joshua?.id ?? ""),
+      fallbackAssigneeId,
       fallbackCategory: initialCategory || (lowerRemarks.includes("still in progress") ? "NO PSN" : "With PSN"),
     };
   }
