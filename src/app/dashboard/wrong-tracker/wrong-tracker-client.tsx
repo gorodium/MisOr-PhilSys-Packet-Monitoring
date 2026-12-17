@@ -145,6 +145,8 @@ export function WrongTrackerClient() {
     } else if (lowerRemarks.includes("no photo") || lowerRemarks.includes("no qr")) {
       const aaron = assigneesList.find(a => a.name.toLowerCase().includes("aaron"));
       if (aaron) initialAssigneeId = aaron.id;
+    } else if (replyLower.includes("mvs concerns")) {
+      initialCategory = "MVS Concerns";
     }
 
     setAssigneeId(initialAssigneeId);
@@ -224,7 +226,7 @@ export function WrongTrackerClient() {
             Wrong Tracker — Refile Queue
           </h1>
           <p style={{ color: "var(--muted)", margin: 0, fontSize: "14px" }}>
-            Packets where Matrix replied "Kindly file this TRN to the correct tracker". Select a packet to refile it.
+            Packets where Matrix replied to refile or resubmit to another tracker (e.g. Updating Concerns, correct tracker). Select a packet to refile it.
           </p>
         </div>
         <button onClick={fetchPackets} disabled={loading} className="btn btn-outline" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
