@@ -19,6 +19,7 @@ const schema = z.object({
 const KNOWN_CATEGORY_IDS: Record<string, number> = {
   "NO PSN": 562,
   "With PSN": 563,
+  "No QR": 565,
   "Regclient Issue": 580,
   "No QR and Photo": 600,
 };

@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { AlertTriangle, Send, RefreshCw, Loader2, X, ExternalLink, FileText } from "lucide-react";
+import { useState, useEffect, useRef } from "react";
+import { AlertTriangle, Send, RefreshCw, Loader2, X, ExternalLink, FileText, Layers } from "lucide-react";
 
 type WrongTrackerPacket = {
   id: string;
@@ -66,6 +66,14 @@ export function WrongTrackerClient() {
   const [trackersList, setTrackersList] = useState<{ id: number; name: string }[]>([]);
   const [assigneesList, setAssigneesList] = useState<{ id: number; name: string }[]>([]);
 
+  // Batch Refile All state
+  const [showRefileAllModal, setShowRefileAllModal] = useState(false);
+  const [batchAssigneeId, setBatchAssigneeId] = useState<number | "">("");
+  const [batchCategoryName, setBatchCategoryName] = useState<string>("");
+  const [batchRefiling, setBatchRefiling] = useState(false);
+  const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0, succeeded: 0, failed: 0 });
+  const stopBatchRef = useRef(false);
+
   async function fetchPackets() {
     setLoading(true);
     try {
@@ -104,10 +112,7 @@ export function WrongTrackerClient() {
     fetchOptions();
   }, []);
 
-  function openModal(packet: WrongTrackerPacket) {
-    setSelectedPacket(packet);
-
-    // Try to auto-detect tracker from the reply message
+  function resolvePacketDefaults(packet: WrongTrackerPacket) {
     const replyLower = (packet.latestMatrixReply || "").toLowerCase();
     let defaultTrackerName = "ePhilID TRN Concerns";
     if (replyLower.includes("qr") || replyLower.includes("photo")) {
@@ -116,45 +121,131 @@ export function WrongTrackerClient() {
       defaultTrackerName = "Updating Concerns";
     }
 
-    const foundTracker = trackersList.find(t => t.name.toLowerCase().includes(defaultTrackerName.toLowerCase())) || 
-                         trackersList.find(t => t.name.toLowerCase().includes("trn concerns"));
-    setTrackerId(foundTracker ? foundTracker.id : (trackersList[0]?.id || ""));
-    setSubject(`${defaultTrackerName} - Misamis Oriental`);
-    
-    // Auto Matrix Filing logic on Requests (using original remarks if available, fallback to issueCategory)
-    const remarksToUse = packet.originalRemarks || packet.issueCategory || "";
-    setDescription(`TRN: ${packet.normalizedPacketCode}\n\nDescribe the TRN issue/s: ${remarksToUse}`);
-    
-    setStatusId(1);
-    setPriorityId(2);
+    const foundTracker =
+      trackersList.find(t => t.name.toLowerCase().includes(defaultTrackerName.toLowerCase())) ||
+      trackersList.find(t => t.name.toLowerCase().includes("trn concerns"));
 
-    // Apply default assignee and category based on remarks (exactly like Requests section)
+    const remarksToUse = packet.originalRemarks || packet.issueCategory || "";
+    const lowerRemarks = remarksToUse.toLowerCase();
+    const aaron = assigneesList.find(a => a.name.toLowerCase().includes("aaron"));
+    const joshua = assigneesList.find(a => a.name.toLowerCase().includes("joshua"));
+
     let initialAssigneeId: number | "" = "";
     let initialCategory = "";
 
-    const lowerRemarks = remarksToUse.toLowerCase();
-
     if (lowerRemarks.includes("unclickable")) {
       initialCategory = "With PSN";
-      const aaron = assigneesList.find(a => a.name.toLowerCase().includes("aaron"));
       if (aaron) initialAssigneeId = aaron.id;
     } else if (lowerRemarks.includes("still in progress")) {
       initialCategory = "NO PSN";
-      const joshua = assigneesList.find(a => a.name.toLowerCase().includes("joshua"));
       if (joshua) initialAssigneeId = joshua.id;
     } else if (lowerRemarks.includes("no photo") || lowerRemarks.includes("no qr")) {
-      const aaron = assigneesList.find(a => a.name.toLowerCase().includes("aaron"));
+      initialCategory = "No QR and Photo";
       if (aaron) initialAssigneeId = aaron.id;
     } else if (replyLower.includes("mvs concerns")) {
       initialCategory = "MVS Concerns";
     }
 
-    setAssigneeId(initialAssigneeId);
-    setCategoryId(initialCategory);
+    return {
+      defaultTrackerName,
+      trackerId: foundTracker ? foundTracker.id : (trackersList[0]?.id || ""),
+      subject: `${defaultTrackerName} - Misamis Oriental`,
+      description: `TRN: ${packet.normalizedPacketCode}\n\nDescribe the TRN issue/s: ${remarksToUse}`,
+      initialAssigneeId,
+      initialCategory,
+      fallbackAssigneeId: lowerRemarks.includes("still in progress") ? (joshua?.id ?? aaron?.id ?? "") : (aaron?.id ?? joshua?.id ?? ""),
+      fallbackCategory: initialCategory || (lowerRemarks.includes("still in progress") ? "NO PSN" : "With PSN"),
+    };
+  }
+
+  function openModal(packet: WrongTrackerPacket) {
+    setSelectedPacket(packet);
+    const defaults = resolvePacketDefaults(packet);
+
+    setTrackerId(defaults.trackerId);
+    setSubject(defaults.subject);
+    setDescription(defaults.description);
+    setStatusId(1);
+    setPriorityId(2);
+    setAssigneeId(defaults.initialAssigneeId);
+    setCategoryId(defaults.initialCategory);
 
     const today = new Date();
     setStartDate(formatDate(today));
     setDueDate(formatDate(getNextWorkday(today)));
+  }
+
+  async function executeRefileAll() {
+    if (batchRefiling || packets.length === 0) return;
+
+    const snapshot = [...packets];
+    setShowRefileAllModal(false);
+    setErrorMessage("");
+    setSuccessMessage("");
+    stopBatchRef.current = false;
+    setBatchRefiling(true);
+    setBatchProgress({ current: 0, total: snapshot.length, succeeded: 0, failed: 0 });
+
+    const today = new Date();
+    const batchStartDate = formatDate(today);
+    const batchDueDate = formatDate(getNextWorkday(today));
+
+    let succeeded = 0;
+    let failed = 0;
+    const failedTickets: string[] = [];
+
+    for (let i = 0; i < snapshot.length; i++) {
+      if (stopBatchRef.current) break;
+
+      const packet = snapshot[i];
+      const defaults = resolvePacketDefaults(packet);
+      const chosenAssignee = batchAssigneeId || defaults.initialAssigneeId || defaults.fallbackAssigneeId || undefined;
+      const chosenCategory = batchCategoryName || defaults.fallbackCategory || undefined;
+
+      try {
+        const res = await fetch(`/api/packets/wrong-tracker/file`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            packetId: packet.id,
+            trackerId: defaults.trackerId || undefined,
+            title: defaults.subject,
+            body: defaults.description,
+            statusId: 1,
+            priorityId: 2,
+            assigneeId: chosenAssignee || undefined,
+            categoryName: chosenCategory,
+            startDate: batchStartDate,
+            dueDate: batchDueDate,
+          })
+        });
+
+        if (res.ok) {
+          succeeded++;
+          setPackets(prev => prev.filter(p => p.id !== packet.id));
+        } else {
+          failed++;
+          failedTickets.push(packet.normalizedPacketCode);
+        }
+      } catch {
+        failed++;
+        failedTickets.push(packet.normalizedPacketCode);
+      }
+
+      setBatchProgress({ current: i + 1, total: snapshot.length, succeeded, failed });
+      await new Promise(r => setTimeout(r, 400));
+    }
+
+    setBatchRefiling(false);
+    await fetchPackets();
+
+    if (stopBatchRef.current) {
+      setSuccessMessage(`Stopped Refile All early. Refiled ${succeeded} packet(s)${failed > 0 ? `, ${failed} failed` : ""}.`);
+    } else if (failed > 0) {
+      setErrorMessage(`Refile All complete: ${succeeded} succeeded, ${failed} failed (${failedTickets.slice(0, 5).join(", ")}${failedTickets.length > 5 ? "..." : ""}).`);
+    } else {
+      setSuccessMessage(`Successfully refiled all ${succeeded} packet(s) to their target trackers.`);
+    }
   }
 
   function handleTrackerChange(id: number) {
@@ -229,11 +320,42 @@ export function WrongTrackerClient() {
             Packets where Matrix replied to refile or resubmit to another tracker (e.g. Updating Concerns, correct tracker). Select a packet to refile it.
           </p>
         </div>
-        <button onClick={fetchPackets} disabled={loading} className="btn btn-outline" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-          {loading ? <Loader2 size={15} className="spin" /> : <RefreshCw size={15} />}
-          Refresh
-        </button>
+        <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            onClick={() => setShowRefileAllModal(true)}
+            disabled={loading || batchRefiling || packets.length === 0}
+            className="btn btn-primary"
+            style={{ display: "flex", alignItems: "center", gap: "6px" }}
+          >
+            {batchRefiling ? <Loader2 size={15} className="spin" /> : <Layers size={15} />}
+            {batchRefiling ? `Refiling ${batchProgress.current}/${batchProgress.total}...` : `Refile All (${packets.length})`}
+          </button>
+          <button onClick={fetchPackets} disabled={loading || batchRefiling} className="btn btn-outline" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+            {loading ? <Loader2 size={15} className="spin" /> : <RefreshCw size={15} />}
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {/* Batch Refiling Progress Banner */}
+      {batchRefiling && (
+        <div style={{ background: "#eff6ff", border: "1px solid #bfdbfe", color: "#1e3a8a", borderRadius: "8px", padding: "12px 16px", marginBottom: "16px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", flex: 1 }}>
+            <Loader2 size={16} className="spin" />
+            <span>
+              Refiling packets to Matrix: <strong>{batchProgress.current}</strong> of <strong>{batchProgress.total}</strong>
+              {" "}({batchProgress.succeeded} succeeded{batchProgress.failed > 0 ? `, ${batchProgress.failed} failed` : ""})
+            </span>
+          </div>
+          <button
+            onClick={() => { stopBatchRef.current = true; }}
+            className="btn btn-outline"
+            style={{ padding: "4px 12px", fontSize: "12px" }}
+          >
+            Stop
+          </button>
+        </div>
+      )}
 
       {/* Success / Error messages */}
       {successMessage && (
@@ -314,6 +436,7 @@ export function WrongTrackerClient() {
                     <td style={{ padding: "14px 20px" }}>
                       <button
                         onClick={() => openModal(packet)}
+                        disabled={batchRefiling}
                         className="btn btn-primary"
                         style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "13px", padding: "8px 14px" }}
                       >
@@ -327,6 +450,62 @@ export function WrongTrackerClient() {
           </table>
         </div>
       </div>
+
+      {/* Refile All Confirmation Modal */}
+      {showRefileAllModal && (
+        <div style={{ position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.5)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: "16px" }} onClick={() => setShowRefileAllModal(false)}>
+          <div style={{ backgroundColor: "var(--surface)", borderRadius: "12px", width: "100%", maxWidth: "520px", boxShadow: "0 20px 60px rgba(0,0,0,0.3)", overflow: "hidden" }} onClick={e => e.stopPropagation()}>
+            <div style={{ padding: "20px 24px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h2 style={{ margin: 0, fontSize: "18px", fontWeight: 700, color: "var(--text)" }}>
+                Confirm Refile All ({packets.length})
+              </h2>
+              <button onClick={() => setShowRefileAllModal(false)} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--muted)", padding: "4px" }}>
+                <X size={20} />
+              </button>
+            </div>
+            <div style={{ padding: "20px 24px", display: "flex", flexDirection: "column", gap: "14px" }}>
+              <p style={{ margin: 0, fontSize: "14px", color: "var(--text)", lineHeight: 1.5 }}>
+                This will file <strong>{packets.length}</strong> new Matrix ticket(s) automatically under their detected target tracker:
+              </p>
+              <div style={{ background: "#f8fafc", border: "1px solid var(--border)", borderRadius: "8px", padding: "10px 14px", fontSize: "13px", display: "flex", flexDirection: "column", gap: "4px" }}>
+                {Object.entries(
+                  packets.reduce<Record<string, number>>((acc, p) => {
+                    const t = resolvePacketDefaults(p).defaultTrackerName;
+                    acc[t] = (acc[t] || 0) + 1;
+                    return acc;
+                  }, {})
+                ).map(([name, count]) => (
+                  <div key={name} style={{ display: "flex", justifyContent: "space-between" }}>
+                    <span>{name}</span>
+                    <strong>{count} packet{count === 1 ? "" : "s"}</strong>
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                <label style={{ fontSize: "13px", fontWeight: 600 }}>Assignee (optional override)</label>
+                <select className="input" value={batchAssigneeId} onChange={e => setBatchAssigneeId(e.target.value ? Number(e.target.value) : "")}>
+                  <option value="">Auto-detect by remarks (Aaron / Joshua)</option>
+                  {assigneesList.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                <label style={{ fontSize: "13px", fontWeight: 600 }}>Category (optional override)</label>
+                <select className="input" value={batchCategoryName} onChange={e => setBatchCategoryName(e.target.value)}>
+                  <option value="">Auto-detect by remarks/reply (With PSN / NO PSN / MVS Concerns)</option>
+                  {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", paddingTop: "8px", borderTop: "1px solid var(--border)" }}>
+                <button type="button" onClick={() => setShowRefileAllModal(false)} className="btn btn-outline">Cancel</button>
+                <button type="button" onClick={executeRefileAll} className="btn btn-primary" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                  <Send size={15} />
+                  Start Refile All ({packets.length})
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Filing Modal */}
       {selectedPacket && (
